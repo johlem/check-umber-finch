@@ -13,6 +13,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import struct
@@ -20,7 +21,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "2.0"
+VERSION = "2.1"
 PAYLOAD = "umber-finch.bin"
 # Published by LiteLoaderCC in lab/reports/umber-finch-re/README.md.
 KNOWN_HASHES = {
@@ -84,7 +85,9 @@ def is_claude_name(name):
         ("claude-code", "claude_code", "claudecode"))
 
 class Scan:
-    def __init__(self):
+    def __init__(self, nix_store=Path("/nix/store")):
+        self.nix_store = nix_store.expanduser().resolve()
+        self.nix_paths = {}
         self.payloads, self.references, self.errors = [], [], []
         self.visited_files, self.visited_dirs = set(), set()
         self.targets, self.packages = [], []
@@ -278,11 +281,17 @@ class Scan:
                         dirs.remove(d)
                         # Avoid escaping an application tree via arbitrary links.
                         # Flag skipped symlinked resource folders explicitly.
-                        if d.lower() in ("resources", "app", "app.asar.unpacked", "current"):
+                        if d.lower() in ("resources", "app", "app.asar.unpacked", "current") or (
+                                self.nix_store in root.parents and d.lower() in
+                                ("lib", "lib64", "share", "opt")):
                             try:
                                 resolved = p.resolve(strict=True)
                                 if root not in resolved.parents and resolved != root:
-                                    self.error(p, "external resource symlink; scan target with --path")
+                                    if self.nix_store in resolved.parents:
+                                        # Follow app-resource links into other immutable Nix outputs.
+                                        self.scan_path(resolved)
+                                    else:
+                                        self.error(p, "external resource symlink; scan target with --path")
                             except (OSError, RuntimeError) as e:
                                 self.error(p, e)
                 for name in sorted(files):
@@ -292,7 +301,65 @@ class Scan:
         except (OSError, RuntimeError) as e:
             self.error(path, e)
 
-    def discover(self):
+    def nix_package_root(self, path):
+        try:
+            relative = path.resolve(strict=True).relative_to(self.nix_store)
+            return self.nix_store / relative.parts[0] if relative.parts else None
+        except (OSError, ValueError, RuntimeError):
+            return None
+
+    def discover_nix(self, explicit_store=False):
+        # NixOS stores application files in /nix/store/<hash>-<package>.
+        # No nix commands, downloads, evaluation, builds, or garbage collection.
+        try:
+            entries = sorted(self.nix_store.iterdir())
+        except FileNotFoundError:
+            if explicit_store:
+                self.error(self.nix_store, "specified Nix store does not exist")
+            return
+        except OSError as e:
+            self.error(self.nix_store, e)
+            return
+        home = Path.home()
+        state = Path(os.environ.get("XDG_STATE_HOME") or home / ".local/state")
+        profiles = [Path("/run/current-system/sw"), home / ".nix-profile",
+                    state / "nix/profiles/profile",
+                    Path("/nix/var/nix/profiles/default")]
+        try:
+            import pwd
+            user = pwd.getpwuid(os.getuid()).pw_name
+            profiles += [Path("/etc/profiles/per-user") / user,
+                         Path("/nix/var/nix/profiles/per-user") / user / "profile"]
+        except (KeyError, OSError):
+            pass
+        links = [p / sub / name for p in profiles for sub, names in (
+                    ("bin", ("claude-desktop", "Claude", "claude-desktop-linux")),
+                    ("share/applications", ("claude-desktop.desktop", "claude.desktop"))) for name in names]
+        for cmd in ("claude-desktop", "Claude", "claude-desktop-linux"):
+            launcher = shutil.which(cmd)
+            if launcher:
+                links.append(Path(launcher))
+        for link in links:
+            root = self.nix_package_root(link)
+            if root is not None:
+                self.nix_paths[str(root)] = "profile/PATH-linked"
+        for entry in entries:
+            # Exclude derivations, installers and Claude Code CLI, and avoid
+            # recursively walking all unrelated Nix store packages.
+            name = re.sub(r"^[0-9a-z]{32}-", "", entry.name.lower())
+            desktop_name = any(x in name for x in (
+                "claude-desktop", "claude_desktop", "claudedesktop",
+                "claude-for-linux", "anthropic-claude"))
+            if not desktop_name or not is_claude_name(name):
+                continue
+            if entry.is_dir():
+                self.nix_paths.setdefault(str(entry), "store-only; may be cached or inactive")
+        for path, origin in sorted(self.nix_paths.items(),
+                                   key=lambda item: (item[1] != "profile/PATH-linked", item[0])):
+            self.scan_path(Path(path))
+
+    def discover(self, explicit_store=False):
+        self.discover_nix(explicit_store)
         # Debian/Ubuntu package registry; no package managers are modified.
         if shutil.which("dpkg-query"):
             try:
@@ -343,7 +410,11 @@ class Scan:
         if launcher:
             try:
                 real = Path(launcher).resolve(strict=True)
-                if is_claude_name(real.parent.name):
+                root = self.nix_package_root(real)
+                if root is not None:
+                    self.nix_paths[str(root)] = "profile/PATH-linked"
+                    self.scan_path(root)
+                elif is_claude_name(real.parent.name):
                     self.scan_path(real.parent)
                 elif not (self.archives or self.code_files):
                     self.error(real, "launcher found but application resources not located; use --path")
@@ -363,26 +434,39 @@ class Scan:
         else:
             code, status = 0, "NO_KNOWN_INDICATORS"
         return {"status": status, "exit_code": code, "scan_incomplete": incomplete,
-                "packages": self.packages, "directories": self.targets,
+                "packages": self.packages, "directories": sorted(set(self.targets)),
+                "nix_paths": self.nix_paths,
                 "archives": self.archives, "code_files": self.code_files,
                 "binary_candidates": self.binary_files, "payloads": self.payloads,
                 "references": self.references, "errors": self.errors,
                 "scope": "Static scan of selected/discovered application files only; activity and historical collection are not assessed."}
 
 def main():
-    parser = argparse.ArgumentParser(prog="check-umber-finch-v2.sh", description="Offline Claude Desktop Umber Finch scanner (Linux)",
+    class Parser(argparse.ArgumentParser):
+        def error(self, message):
+            self.print_usage(sys.stderr)
+            self.exit(64, self.prog + ": " + message + "\n")
+    parser = Parser(prog="check-umber-finch.sh", description="Offline Claude Desktop Umber Finch scanner (Linux)",
         epilog="Exit codes: 0 no known indicators in scanned files; 1 payload; 2 references only; 3 inconclusive. --path replaces auto-discovery; repeat for multiple locations.")
     parser.add_argument("--path", type=Path, action="append", default=[],
                         help="scan only this installation directory, ASAR, or payload file")
+    parser.add_argument("--nix-store", type=Path, default=None,
+                        help="alternate Nix store to include in auto-discovery (default /nix/store)")
+    parser.add_argument("--nix-only", action="store_true",
+                        help="restrict automatic discovery to Nix store and profiles")
     parser.add_argument("--json", action="store_true", help="machine-readable output")
     parser.add_argument("--version", action="version", version=VERSION)
     args = parser.parse_args()
-    scanner = Scan()
+    if args.nix_only and args.path:
+        parser.error("--nix-only and --path cannot be combined")
+    scanner = Scan(args.nix_store or Path("/nix/store"))
     if args.path:
         for path in args.path:
             scanner.scan_path(path)
+    elif args.nix_only:
+        scanner.discover_nix(explicit_store=True)
     else:
-        scanner.discover()
+        scanner.discover(explicit_store=args.nix_store is not None)
     r = scanner.result()
     if args.json:
         print(json.dumps(r, indent=2, ensure_ascii=True))
@@ -390,6 +474,8 @@ def main():
         print("Claude Desktop | Umber Finch checker v" + VERSION)
         for pkg in r["packages"]:
             print("Package:", pkg["name"], pkg["version"], "(not an authenticity check)")
+        for path, origin in r["nix_paths"].items():
+            print("[NIX]", display(path), "-", origin)
         for item in r["payloads"]:
             print("[PAYLOAD]", display(item["path"]), "-", item["bytes"], "bytes")
             print("  SHA-256:", item["sha256"])
@@ -413,6 +499,8 @@ def main():
             print("References alone do not prove that the payload exists or is active.")
         elif r["status"] == "NO_KNOWN_INDICATORS":
             print("No known indicators in inspected files; not proof of absence system-wide.")
+        if r["nix_paths"]:
+            print("Nix store copies may be cached or inactive; detection does not identify a currently running application.")
         print(r["scope"])
     return r["exit_code"]
 
